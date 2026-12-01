@@ -6,7 +6,9 @@ import {
   jsonb,
   timestamp,
   index,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 import { createId } from '@paralleldrive/cuid2';
 import { users } from './users';
 import { forms, formFields, fieldTypeEnum } from './forms';
@@ -18,6 +20,7 @@ export const responses = pgTable(
     formId: text('form_id').notNull().references(() => forms.id, { onDelete: 'cascade' }),
     submitterUserId: text('submitter_user_id').references(() => users.id, { onDelete: 'set null' }),
     submitterIpHash: text('submitter_ip_hash'), // sha256 of anonymized IP
+    dedupKey: text('dedup_key'),
     userAgent: text('user_agent'),
     referrer: text('referrer'),
     completionTimeMs: integer('completion_time_ms'),
@@ -28,6 +31,10 @@ export const responses = pgTable(
   (table) => ({
     formCreatedIdx: index('responses_form_created_idx').on(table.formId, table.createdAt),
     formSpamIdx: index('responses_form_spam_idx').on(table.formId, table.isSpam),
+    formUserIdx: index('responses_form_user_idx').on(table.formId, table.submitterUserId),
+    formDedupKeyIdx: uniqueIndex('responses_form_dedup_key_idx')
+      .on(table.formId, table.dedupKey)
+      .where(sql`${table.dedupKey} IS NOT NULL AND ${table.isSpam} = false`),
   }),
 );
 

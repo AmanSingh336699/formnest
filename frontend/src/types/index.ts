@@ -94,8 +94,12 @@ export interface FormTheme {
   logoUrl?: string;
 }
 
+export type DuplicateCheckMode = 'visitor' | 'email' | 'account' | 'ip';
+
 export interface FormSettings {
   allowMultipleSubmissions?: boolean;
+  duplicateCheckMode?: DuplicateCheckMode;
+  alreadySubmittedMessage?: string;
   showProgressBar?: boolean;
   redirectUrl?: string;
   successMessage?: string;
@@ -126,6 +130,8 @@ export interface Form extends FormSummary {
   theme: FormTheme | null;
   settings: FormSettings | null;
   fields: FormField[];
+  alreadySubmitted?: boolean;
+  requiresAuth?: boolean;
 }
 
 export interface ResponseRow {

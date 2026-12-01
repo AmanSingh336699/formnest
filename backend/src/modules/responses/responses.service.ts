@@ -1,9 +1,12 @@
 import { eq, and, desc, asc, sql } from 'drizzle-orm';
 import { db } from '../../config/database';
+import { redis } from '../../config/redis';
 import { responses, responseAnswers, type Response, type ResponseAnswer } from '../../../drizzle/schema/responses';
 import { forms } from '../../../drizzle/schema/forms';
-import { NotFoundError, ForbiddenError } from '../../lib/AppError';
+import { NotFoundError, ForbiddenError, ConflictError } from '../../lib/AppError';
 import { recordAudit } from '../../lib/auditLog';
+import { DEDUP_CACHE_TTL_SEC, dedupCacheKey, isPgUniqueViolation } from '../../lib/submissionDedup';
+import { safeRedisWrite } from '../../lib/redisSafe';
 import type { AuthenticatedUser } from '../../middleware/auth.middleware';
 
 async function assertFormOwnership(formId: string, userId: string): Promise<void> {
@@ -73,6 +76,12 @@ export const responsesService = {
       }
     });
 
+    if (existing.dedupKey) {
+      await safeRedisWrite('dedup:del-on-delete', () =>
+        redis.del(dedupCacheKey(existing.formId, existing.dedupKey!)),
+      );
+    }
+
     await recordAudit({
       userId: user.id,
       entityType: 'response',
@@ -87,23 +96,39 @@ export const responsesService = {
     const existing = await this.getOne(user, responseId);
     if (existing.isSpam === isSpam) return;
 
-    await db.transaction(async (tx) => {
-      await tx
-        .update(responses)
-        .set({ isSpam, spamReason: isSpam ? 'manual' : null })
-        .where(eq(responses.id, responseId));
+    try {
+      await db.transaction(async (tx) => {
+        await tx
+          .update(responses)
+          .set({ isSpam, spamReason: isSpam ? 'manual' : null })
+          .where(eq(responses.id, responseId));
 
-      if (isSpam) {
-        await tx
-          .update(forms)
-          .set({ totalResponses: sql`GREATEST(${forms.totalResponses} - 1, 0)` })
-          .where(eq(forms.id, existing.formId));
-      } else {
-        await tx
-          .update(forms)
-          .set({ totalResponses: sql`${forms.totalResponses} + 1` })
-          .where(eq(forms.id, existing.formId));
+        if (isSpam) {
+          await tx
+            .update(forms)
+            .set({ totalResponses: sql`GREATEST(${forms.totalResponses} - 1, 0)` })
+            .where(eq(forms.id, existing.formId));
+        } else {
+          await tx
+            .update(forms)
+            .set({ totalResponses: sql`${forms.totalResponses} + 1` })
+            .where(eq(forms.id, existing.formId));
+        }
+      });
+    } catch (err) {
+      if (isPgUniqueViolation(err)) {
+        throw new ConflictError('Another non-spam submission from this user already exists', 'ALREADY_SUBMITTED');
       }
-    });
+      throw err;
+    }
+
+    if (existing.dedupKey) {
+      const key = dedupCacheKey(existing.formId, existing.dedupKey);
+      if (isSpam) {
+        await safeRedisWrite('dedup:del-on-spam', () => redis.del(key));
+      } else {
+        await safeRedisWrite('dedup:set-on-unspam', () => redis.set(key, '1', 'EX', DEDUP_CACHE_TTL_SEC));
+      }
+    }
   },
 };

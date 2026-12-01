@@ -8,6 +8,8 @@ import { Input } from '../../components/ui/Input';
 import { Textarea } from '../../components/ui/Textarea';
 import { Button } from '../../components/ui/Button';
 import { Switch } from '../../components/ui/Switch';
+import { Select } from '../../components/ui/Select';
+import type { DuplicateCheckMode } from '../../types';
 import toast from 'react-hot-toast';
 
 export function FormSettingsPage(): JSX.Element {
@@ -21,6 +23,9 @@ export function FormSettingsPage(): JSX.Element {
   const [redirectUrl, setRedirectUrl] = useState('');
   const [notifyOnResponse, setNotifyOnResponse] = useState(false);
   const [maxResponses, setMaxResponses] = useState('');
+  const [allowMultipleSubmissions, setAllowMultipleSubmissions] = useState(false);
+  const [duplicateCheckMode, setDuplicateCheckMode] = useState<DuplicateCheckMode>('visitor');
+  const [alreadySubmittedMessage, setAlreadySubmittedMessage] = useState('');
 
   // Form डेटा लोड होने पर स्टेट्स को केवल एक बार इनिशियलाइज़ करें
   useEffect(() => {
@@ -31,6 +36,9 @@ export function FormSettingsPage(): JSX.Element {
       setRedirectUrl(form.settings?.redirectUrl ?? '');
       setNotifyOnResponse(form.settings?.notifyOnResponse ?? false);
       setMaxResponses(form.settings?.maxResponses ? String(form.settings.maxResponses) : '');
+      setAllowMultipleSubmissions(form.settings?.allowMultipleSubmissions ?? false);
+      setDuplicateCheckMode(form.settings?.duplicateCheckMode ?? 'visitor');
+      setAlreadySubmittedMessage(form.settings?.alreadySubmittedMessage ?? '');
     }
   }, [form]);
 
@@ -40,6 +48,9 @@ export function FormSettingsPage(): JSX.Element {
         customSlug: customSlug || null,
         settings: {
           ...(form?.settings ?? {}),
+          allowMultipleSubmissions,
+          duplicateCheckMode,
+          alreadySubmittedMessage: alreadySubmittedMessage.trim() || undefined,
           successMessage: successMessage || undefined,
           closedMessage: closedMessage || undefined,
           redirectUrl: redirectUrl || undefined,
@@ -178,6 +189,51 @@ export function FormSettingsPage(): JSX.Element {
               rows={2}
               className="bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100"
             />
+
+            <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-4">
+              <div className="rounded-lg bg-slate-50 dark:bg-slate-950/40 p-3 border border-slate-100 dark:border-slate-800/60">
+                <Switch
+                  checked={!allowMultipleSubmissions}
+                  onChange={(limitOne) => setAllowMultipleSubmissions(!limitOne)}
+                  label="Limit to 1 response per user"
+                  description="Prevent the same respondent from submitting this form multiple times."
+                />
+              </div>
+
+              {!allowMultipleSubmissions && (
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <Select
+                    label="Duplicate protection method"
+                    value={duplicateCheckMode}
+                    onChange={(e) => setDuplicateCheckMode(e.target.value as DuplicateCheckMode)}
+                    options={[
+                      { value: 'visitor', label: 'Browser cookie (Default — no login needed)' },
+                      { value: 'email', label: 'Email field (1 per email address)' },
+                      { value: 'account', label: 'Logged-in account (Strictest)' },
+                      { value: 'ip', label: 'IP address (Strict — shared Wi-Fi affected)' },
+                    ]}
+                    helpText={
+                      duplicateCheckMode === 'email'
+                        ? 'Uses the first Email field in your form (falls back to browser cookie if absent).'
+                        : duplicateCheckMode === 'account'
+                          ? 'Respondents must sign in to FormNest before submitting.'
+                          : duplicateCheckMode === 'ip'
+                            ? 'Blocks repeat submissions from the exact same IP address.'
+                            : 'Uses a signed HttpOnly cookie to detect repeat submissions on the same browser.'
+                    }
+                    className="bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100"
+                  />
+                  <Input
+                    label="Already submitted message"
+                    value={alreadySubmittedMessage}
+                    onChange={(e) => setAlreadySubmittedMessage(e.target.value)}
+                    placeholder="You have already submitted a response to this form."
+                    helpText="Shown if a user tries to submit again."
+                    className="bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              )}
+            </div>
           </Card>
         </div>
         

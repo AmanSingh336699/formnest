@@ -104,6 +104,8 @@ export const FormThemeSchema = z
 export const FormSettingsSchema = z
   .object({
     allowMultipleSubmissions: z.boolean().optional(),
+    duplicateCheckMode: z.enum(['visitor', 'email', 'account', 'ip']).optional(),
+    alreadySubmittedMessage: z.string().max(1000).optional(),
     showProgressBar: z.boolean().optional(),
     redirectUrl: z.string().url().startsWith('https://').optional(),
     successMessage: z.string().max(1000).optional(),

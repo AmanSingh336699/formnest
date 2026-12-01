@@ -24,6 +24,9 @@ export function LoginPage(): JSX.Element {
   const [params] = useSearchParams();
   const sessionExpired = params.get("session") === "expired";
   const justVerified = params.get("verified") === "true";
+  const rawRedirect = params.get("redirect");
+  const safeRedirect =
+    rawRedirect && rawRedirect.startsWith("/") && !rawRedirect.startsWith("//") ? rawRedirect : null;
 
   function validate(): boolean {
     const next: typeof errors = {};
@@ -56,7 +59,9 @@ export function LoginPage(): JSX.Element {
         return;
       }
       toast.success(`Welcome back, ${user.name}`);
-      if (user.isAdmin) {
+      if (safeRedirect) {
+        navigate(safeRedirect, { replace: true });
+      } else if (user.isAdmin) {
         navigate("/admin");
       } else {
         navigate("/dashboard");
