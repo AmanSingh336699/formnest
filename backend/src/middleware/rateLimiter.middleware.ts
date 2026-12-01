@@ -106,7 +106,7 @@ export const passwordResetLimiter = createRateLimiter({
 export const publicSubmitLimiter = createRateLimiter({
   ...RATE_LIMITS.PUBLIC_SUBMIT,
   keyPrefix: 'public:submit',
-  identifierFn: (req) => `${req.params.formId ?? req.params.id}:${req.ip ?? 'unknown'}`,
+  identifierFn: (req) => `${req.params.formId ?? req.params.id ?? req.params.slug ?? 'unknown'}:${req.ip ?? 'unknown'}`,
 });
 
 export function apiRateLimiter(req: Request, res: Response, next: NextFunction): void {

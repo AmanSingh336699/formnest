@@ -98,8 +98,12 @@ export interface FormTheme {
   logoUrl?: string;
 }
 
+export type DuplicateCheckMode = 'visitor' | 'email' | 'account' | 'ip';
+
 export interface FormSettings {
   allowMultipleSubmissions?: boolean;
+  duplicateCheckMode?: DuplicateCheckMode;
+  alreadySubmittedMessage?: string;
   showProgressBar?: boolean;
   redirectUrl?: string;
   successMessage?: string;

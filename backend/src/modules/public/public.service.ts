@@ -10,14 +10,29 @@ import {
   type Form,
   type FormField,
   type FieldType,
+  type DuplicateCheckMode,
 } from '../../../drizzle/schema/forms';
 import { users } from '../../../drizzle/schema/users';
 import { createId } from '@paralleldrive/cuid2';
 import { generateUploadParams, uploadBufferToCloudinary, CLOUDINARY_MAX_FILE_BYTES } from '../../config/storage';
 import { responses, responseAnswers, fileUploads } from '../../../drizzle/schema/responses';
 import { emailQueue } from '../../config/queue';
-import { NotFoundError, ValidationError, ForbiddenError } from '../../lib/AppError';
+import {
+  NotFoundError,
+  ValidationError,
+  ForbiddenError,
+  ConflictError,
+  UnauthorizedError,
+} from '../../lib/AppError';
 import { hashIp } from '../../lib/ipAnonymize';
+import {
+  DEDUP_CACHE_TTL_SEC,
+  dedupCacheKey,
+  hmacDedupKey,
+  isPgUniqueViolation,
+  normalizeEmailForDedup,
+  normalizeIp,
+} from '../../lib/submissionDedup';
 import { SUBMIT_GUARDS, PLAN_LIMITS, ALLOWED_MIME_TYPES } from '../../lib/constants';
 import { sanitizePlainText } from '../../lib/sanitize';
 import { formsService } from '../forms/forms.service';
@@ -28,6 +43,8 @@ interface SubmitContext {
   ip: string | null;
   userAgent: string | null;
   referrer: string | null;
+  userId: string | null;
+  visitorId: string | null;
 }
 
 interface SubmitParams {
@@ -193,6 +210,89 @@ export const publicService = {
       .catch((err: unknown) => logger.warn({ err, formId }, 'Failed to increment starts'));
   },
 
+  async hasExistingSubmission(formId: string, dedupKey: string): Promise<boolean> {
+    const cacheKey = dedupCacheKey(formId, dedupKey);
+    const cached = await safeRedis('dedup:get', () => redis.get(cacheKey));
+    if (cached === '1') return true;
+
+    const [existing] = await db
+      .select({ id: responses.id })
+      .from(responses)
+      .where(and(eq(responses.formId, formId), eq(responses.dedupKey, dedupKey), eq(responses.isSpam, false)))
+      .limit(1);
+
+    if (!existing) return false;
+
+    await safeRedisWrite('dedup:warm', () => redis.set(cacheKey, '1', 'EX', DEDUP_CACHE_TTL_SEC));
+    return true;
+  },
+
+  async getSubmissionStatus(
+    form: Form,
+    ctx: { userId: string | null; visitorId: string | null; ip: string | null },
+  ): Promise<{ alreadySubmitted: boolean; requiresAuth: boolean }> {
+    if (form.status !== 'PUBLISHED' || form.settings?.allowMultipleSubmissions === true) {
+      return { alreadySubmitted: false, requiresAuth: false };
+    }
+
+    const mode: DuplicateCheckMode = form.settings?.duplicateCheckMode ?? 'visitor';
+
+    if (mode === 'account') {
+      if (!ctx.userId) return { alreadySubmitted: false, requiresAuth: true };
+      const dedupKey = hmacDedupKey('user', ctx.userId);
+      const alreadySubmitted = await this.hasExistingSubmission(form.id, dedupKey);
+      return { alreadySubmitted, requiresAuth: false };
+    }
+
+    if (mode === 'visitor' && ctx.visitorId) {
+      const dedupKey = hmacDedupKey('visitor', ctx.visitorId);
+      const alreadySubmitted = await this.hasExistingSubmission(form.id, dedupKey);
+      return { alreadySubmitted, requiresAuth: false };
+    }
+
+    if (mode === 'ip') {
+      const cleanIp = normalizeIp(ctx.ip);
+      if (cleanIp) {
+        const dedupKey = hmacDedupKey('ip', cleanIp);
+        const alreadySubmitted = await this.hasExistingSubmission(form.id, dedupKey);
+        return { alreadySubmitted, requiresAuth: false };
+      }
+    }
+
+    return { alreadySubmitted: false, requiresAuth: false };
+  },
+
+  resolveDedupKey(
+    form: Form,
+    validated: Array<{ fieldId: string; fieldType: FieldType; value: unknown }>,
+    ctx: SubmitContext,
+  ): string | null {
+    const mode: DuplicateCheckMode = form.settings?.duplicateCheckMode ?? 'visitor';
+
+    switch (mode) {
+      case 'account':
+        return ctx.userId ? hmacDedupKey('user', ctx.userId) : null;
+      case 'email': {
+        const emailAnswer = validated.find(
+          (v) => v.fieldType === 'EMAIL' && typeof v.value === 'string' && v.value.trim().length > 0,
+        );
+        if (emailAnswer && typeof emailAnswer.value === 'string') {
+          return hmacDedupKey('email', normalizeEmailForDedup(emailAnswer.value));
+        }
+        // Fallback to visitor cookie if form has no EMAIL field or optional email was left blank
+        return ctx.visitorId ? hmacDedupKey('visitor', ctx.visitorId) : null;
+      }
+      case 'ip': {
+        const cleanIp = normalizeIp(ctx.ip);
+        if (cleanIp) return hmacDedupKey('ip', cleanIp);
+        return ctx.visitorId ? hmacDedupKey('visitor', ctx.visitorId) : null;
+      }
+      case 'visitor':
+      default:
+        return ctx.visitorId ? hmacDedupKey('visitor', ctx.visitorId) : null;
+    }
+  },
+
   async submit(params: SubmitParams): Promise<SubmitResult> {
     // 1. Resolve form
     const form = params.bySlug
@@ -213,7 +313,15 @@ export const publicService = {
       );
     }
 
+    // 3. Single-submission policy enforcement
+    const allowMultiple = form.settings?.allowMultipleSubmissions ?? false;
+    const duplicateMode: DuplicateCheckMode = form.settings?.duplicateCheckMode ?? 'visitor';
+    const alreadySubmittedMsg =
+      form.settings?.alreadySubmittedMessage?.trim() || 'You have already submitted a response to this form.';
 
+    if (!allowMultiple && duplicateMode === 'account' && !params.ctx.userId) {
+      throw new UnauthorizedError('Please sign in to submit this form', 'UNAUTHORIZED');
+    }
 
     // 4. Spam: honeypot
     let isSpam = false;
@@ -236,44 +344,74 @@ export const publicService = {
     // 6. Validate answers against current schema
     const validated = await this.validateAnswers(form.fields, params.answers);
 
-    // 7. Persist + enqueue webhooks in single transaction (outbox)
-    const result = await db.transaction(async (tx) => {
-      const [response] = await tx
-        .insert(responses)
-        .values({
-          formId: form.id,
-          submitterIpHash: hashIp(params.ctx.ip ?? ''),
-          userAgent: params.ctx.userAgent ?? null,
-          referrer: params.ctx.referrer ?? null,
-          completionTimeMs,
-          isSpam,
-          spamReason,
-        })
-        .returning();
-
-      if (!response) throw new Error('Failed to insert response');
-
-      if (validated.length > 0) {
-        await tx.insert(responseAnswers).values(
-          validated.map((v) => ({
-            responseId: response.id,
-            fieldId: v.fieldId,
-            fieldType: v.fieldType,
-            value: v.value,
-          })),
-        );
+    // 7. Compute deduplication key and fast-fail before transaction
+    const dedupKey = !allowMultiple && !isSpam ? this.resolveDedupKey(form, validated, params.ctx) : null;
+    if (dedupKey) {
+      const alreadyExists = await this.hasExistingSubmission(form.id, dedupKey);
+      if (alreadyExists) {
+        throw new ConflictError(alreadySubmittedMsg, 'ALREADY_SUBMITTED');
       }
+    }
 
-      if (!isSpam) {
-        await tx
-          .update(forms)
-          .set({
-            totalResponses: sql`${forms.totalResponses} + 1`,
+    // 8. Persist atomically; Postgres partial unique index prevents concurrent race conditions
+    let result: { response: typeof responses.$inferSelect };
+    try {
+      result = await db.transaction(async (tx) => {
+        const [response] = await tx
+          .insert(responses)
+          .values({
+            formId: form.id,
+            submitterUserId: params.ctx.userId ?? null,
+            submitterIpHash: hashIp(params.ctx.ip ?? ''),
+            dedupKey,
+            userAgent: params.ctx.userAgent ?? null,
+            referrer: params.ctx.referrer ?? null,
+            completionTimeMs,
+            isSpam,
+            spamReason,
           })
-          .where(eq(forms.id, form.id));
+          .returning();
+
+        if (!response) throw new Error('Failed to insert response');
+
+        if (validated.length > 0) {
+          await tx.insert(responseAnswers).values(
+            validated.map((v) => ({
+              responseId: response.id,
+              fieldId: v.fieldId,
+              fieldType: v.fieldType,
+              value: v.value,
+            })),
+          );
+        }
+
+        if (!isSpam) {
+          await tx
+            .update(forms)
+            .set({
+              totalResponses: sql`${forms.totalResponses} + 1`,
+            })
+            .where(eq(forms.id, form.id));
+        }
+        return { response };
+      });
+    } catch (err) {
+      if (isPgUniqueViolation(err)) {
+        if (dedupKey) {
+          await safeRedisWrite('dedup:warm-conflict', () =>
+            redis.set(dedupCacheKey(form.id, dedupKey), '1', 'EX', DEDUP_CACHE_TTL_SEC),
+          );
+        }
+        throw new ConflictError(alreadySubmittedMsg, 'ALREADY_SUBMITTED');
       }
-      return { response };
-    });
+      throw err;
+    }
+
+    if (!isSpam && dedupKey) {
+      await safeRedisWrite('dedup:set', () =>
+        redis.set(dedupCacheKey(form.id, dedupKey), '1', 'EX', DEDUP_CACHE_TTL_SEC),
+      );
+    }
 
     if (!isSpam) {
       const dayKey = `analytics:${form.id}:${new Date().toISOString().slice(0, 10)}:completions`;
